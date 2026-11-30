@@ -1,0 +1,29 @@
+{
+  "name": "jive-connector-backend-host-convex",
+  "description": "A Jive connector to Convex: a Convex component that creates an organization's managed server and makes each deploy job a key for it. Not built yet.",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "jive:cicd:get-config": "bun report.ts context",
+    "jive:cicd:build": "bun report.ts build",
+    "jive:cicd:audit": "true",
+    "jive:cicd:deploy:plan": "bun report.ts plan",
+    "jive:cicd:upload-artifacts": "true",
+    "jive:cicd:deploy": "false"
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Publish Tag",
+        "branches": {},
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": false,
+      "runsOn": "ubuntu-latest",
+      "requiredSecrets": []
+    }
+  }
+}

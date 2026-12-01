@@ -1,0 +1,244 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { Effect, Option, Result, pipe } from "effect";
+import { blobOfCredential, type ManagedCredential } from "../src/component/credential";
+import { DEPLOY_KEY_LIFETIME_MS } from "../src/component/managementApi/impl";
+import { convexSystem } from "../src/component/system";
+import { LEAK, TEAM, TOKEN, cloud, resetCloud, serveManagementApi } from "./fakeManagementApi";
+
+/** The connector's Convex code, against a fake Management API. The grant checks in front of it are the abstract's. */
+
+let api: ReturnType<typeof serveManagementApi>;
+beforeAll(() => { api = serveManagementApi(); });
+afterAll(() => api.stop(true));
+beforeEach(resetCloud);
+
+const credential: ManagedCredential = {
+  teamToken: TOKEN, team: TEAM, serverName: "acme", maybeServerUrl: Option.some("https://acme.convex.cloud"), ownProject: "jive-server",
+};
+const call = (changes: Partial<ManagedCredential> = {}) => ({
+  token: { ...credential, ...changes }, ctx: {} as never, immutableIds: null as ReadonlyArray<string> | null, caller: { holder: "repository:r1", organization: "org1" },
+});
+const system = () => convexSystem({ managementApiUrl: () => `http://127.0.0.1:${api.port}` });
+const run = async <A, E>(effect: Effect.Effect<A, E>): Promise<any> => {
+  const result = await Effect.runPromise(pipe(effect, Effect.result));
+  return Result.isFailure(result) ? { failed: result.failure } : result.success;
+};
+
+const deployGrant = { resourceType: "server", instance: "acme", permission: "deploy" };
+const deployJob = { repository: { id: "r1", owner: "acme", name: "acme-organization" }, environment: "latest", step: "deploy" as const, idToken: null };
+interface IssueInput {
+  readonly grant?: Partial<typeof deployGrant>;
+  readonly step?: "context" | "build" | "deploy";
+  readonly credential?: Partial<ManagedCredential>;
+  readonly immutableIds?: ReadonlyArray<string>;
+}
+const issue = (input: IssueInput = {}) =>
+  run(system().issue({ ...call(input.credential), immutableIds: input.immutableIds ?? null, grant: { ...deployGrant, ...input.grant }, job: { ...deployJob, ...(input.step === undefined ? {} : { step: input.step }) } }));
+
+describe("a deploy job's key", () => {
+  test("is for the organization's own production deployment, ends an hour later, and may only deploy and run internal functions", async () => {
+    const before = Date.now();
+    const answer = await issue();
+    expect(answer).toEqual({ status: "issued", variables: { CONVEX_DEPLOY_KEY: "prod:d-acme|key-1" }, expiresAt: expect.any(Number) });
+    expect(cloud.deployKeys).toHaveLength(1);
+    const key = cloud.deployKeys[0]!;
+    expect(key.deployment).toBe("d-acme");
+    expect(key.expiresAt).toBe(answer.expiresAt);
+    expect(key.expiresAt).toBeGreaterThanOrEqual(before + 60 * 60 * 1000);
+    expect(key.expiresAt).toBeLessThanOrEqual(Date.now() + 60 * 60 * 1000);
+    expect(DEPLOY_KEY_LIFETIME_MS).toBe(60 * 60 * 1000);
+    expect(key.allowedActions).toEqual(["deployment:deploy", "deployment:functions:runInternalQueries", "deployment:functions:runInternalMutations", "deployment:functions:runInternalActions"]);
+    expect(JSON.stringify(answer)).not.toContain(TOKEN);
+  });
+
+  const refusals: ReadonlyArray<{ readonly name: string; readonly input: IssueInput; readonly reason: string }> = [
+    { name: "a build job", input: { step: "build" }, reason: "only a deploy job gets a deploy key" },
+    { name: "a context job", input: { step: "context" }, reason: "only a deploy job gets a deploy key" },
+    { name: "another permission", input: { grant: { permission: "administer" } }, reason: "there is no credential for" },
+    { name: "another resource type", input: { grant: { resourceType: "project" } }, reason: "there is no credential for" },
+    { name: "another organization's server", input: { grant: { instance: "other" } }, reason: "the connection is for another server" },
+    { name: "the installing app's own project", input: { grant: { instance: "jive-server" } }, reason: "own project is no organization's" },
+    { name: "a connection made for the installing app's own project", input: { grant: { instance: "jive-server" }, credential: { serverName: "jive-server", maybeServerUrl: Option.some("https://jive-server.convex.cloud") } }, reason: "own project is no organization's" },
+    { name: "a server recorded in another team", input: { credential: { team: TEAM + 1 } }, reason: "is not in the team the token is of" },
+    { name: "a deployment that moved", input: { credential: { maybeServerUrl: Option.some("https://elsewhere.convex.cloud") } }, reason: "whose production deployment is the one recorded" },
+    { name: "another deployment than the one the grant pins", input: { immutableIds: ["d-acme-before"] }, reason: "is not the one the grant names" },
+    { name: "a server with no address recorded", input: { credential: { maybeServerUrl: Option.none() } }, reason: "whose production deployment is the one recorded" },
+  ];
+  for (const { name, input, reason } of refusals) {
+    test(`is refused for ${name}, with nothing made`, async () => {
+      expect(await issue(input)).toEqual({ status: "refused", reason: expect.stringContaining(reason) });
+      expect(cloud.writes).toBe(0);
+    });
+  }
+
+  test("is refused when the organization's project is gone, or has no cloud production deployment", async () => {
+    const { projects, deployments } = cloud;
+    cloud.projects = projects.filter(({ slug }) => slug !== "acme");
+    expect(await issue()).toEqual({ status: "refused", reason: expect.stringContaining("has no project") });
+    cloud.projects = projects;
+    for (const changes of [{ deploymentType: "dev" }, { kind: "local" }]) {
+      cloud.deployments = deployments.map((deployment) => deployment.name === "d-acme" ? { ...deployment, ...changes } : deployment);
+      expect(await issue()).toEqual({ status: "refused", reason: expect.stringContaining("has no project") });
+    }
+    expect(cloud.writes).toBe(0);
+  });
+
+  test("is refused when the project's deployment is the installing app's own", async () => {
+    cloud.deployments = cloud.deployments.map((deployment) => deployment.name === "d-jive-server" ? { ...deployment, name: "d-acme" } : deployment);
+    expect(await issue()).toEqual({ status: "refused", reason: "this server's own deployment is no organization's" });
+    expect(cloud.writes).toBe(0);
+  });
+
+  test("is refused when the installing app's own project or deployment can't be found", async () => {
+    const { projects, deployments } = cloud;
+    cloud.projects = projects.filter(({ slug }) => slug !== "jive-server");
+    expect(await issue()).toEqual({ status: "refused", reason: expect.stringContaining("own deployment could not be found") });
+    cloud.projects = projects;
+    cloud.deployments = deployments.filter(({ name }) => name !== "d-jive-server");
+    expect(await issue()).toEqual({ status: "refused", reason: expect.stringContaining("own deployment could not be found") });
+    expect(cloud.writes).toBe(0);
+  });
+});
+
+describe("the recorded server among several deployments", () => {
+  /** Another production deployment of a project, listed before or after the one already there. */
+  const another = (projectId: number, name: string, place: "before" | "after") => {
+    const added = { projectId, name, deploymentType: "prod", deploymentUrl: `https://${name}.convex.cloud`, kind: "cloud" };
+    cloud.deployments = place === "before" ? [added, ...cloud.deployments] : [...cloud.deployments, added];
+  };
+  for (const place of ["before", "after"] as const) {
+    test(`gets the key, never the other, when the other is listed ${place} it`, async () => {
+      another(2, "acme-again", place);
+      const deploymentNames = cloud.deployments.map(({ name }) => name);
+      expect(await issue()).toMatchObject({ status: "issued" });
+      expect(cloud.deployKeys.map(({ deployment }) => deployment)).toEqual(["d-acme"]);
+      expect(await run(system().resources.server.get({ ...call(), id: "acme", parts: { name: "acme" } }))).toMatchObject({ status: "found", resource: { url: "https://acme.convex.cloud" } });
+      expect(cloud.deployments.map(({ name }) => name)).toEqual(deploymentNames);
+      expect(cloud.writes).toBe(1);
+    });
+  }
+  test("is refused when none is the one recorded, or two claim its address", async () => {
+    const { deployments } = cloud;
+    cloud.deployments = deployments.map((deployment) => deployment.name === "d-acme" ? { ...deployment, deploymentUrl: "https://elsewhere.convex.cloud" } : deployment);
+    another(2, "acme-again", "before");
+    expect(await issue()).toMatchObject({ status: "refused" });
+    cloud.deployments = [...deployments, { ...deployments.find(({ name }) => name === "d-acme")!, name: "d-acme-twin" }];
+    expect(await issue()).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toBe(0);
+  });
+  test("with no address recorded is found only when it is the only one", async () => {
+    const get = () => run(system().resources.server.get({ ...call({ maybeServerUrl: Option.none() }), id: "acme", parts: { name: "acme" } }));
+    expect(await get()).toMatchObject({ status: "found" });
+    another(2, "acme-again", "after");
+    expect(await get()).toEqual({ status: "missing" });
+  });
+  for (const place of ["before", "after"] as const) {
+    test(`is refused when it is any of the installing app's own, the first or not (${place})`, async () => {
+      another(1, "jive-server-again", place);
+      cloud.deployments = cloud.deployments.map((deployment) => deployment.name === "d-jive-server" ? { ...deployment, name: "d-acme" } : deployment);
+      expect(await issue()).toMatchObject({ status: "refused" });
+      cloud.deployments = cloud.deployments.map((deployment) => deployment.name === "jive-server-again" ? { ...deployment, name: "d-acme" } : deployment.projectId === 1 ? { ...deployment, name: "d-jive-server" } : deployment);
+      expect(await issue()).toMatchObject({ status: "refused" });
+      expect(cloud.writes).toBe(0);
+    });
+  }
+  test("is found beside a local deployment, which Convex lists with no address", async () => {
+    cloud.deployments = [{ projectId: 2, name: "local-acme", deploymentType: "dev", kind: "local" } as never, ...cloud.deployments];
+    expect(await issue()).toMatchObject({ status: "issued" });
+  });
+  test("that is created gets no second one: a project already there is refused, whatever it holds", async () => {
+    cloud.deployments = cloud.deployments.filter(({ projectId }) => projectId !== 2);
+    const create = () => run(system().resources.server.create({ ...call(), spec: { name: "acme", hosting: { kind: "managed", region: "aws-us-east-1" } } }));
+    expect(await create()).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toBe(0);
+  });
+});
+
+describe("a failure", () => {
+  const failures = [
+    { name: "that Convex reports", fail: () => { cloud.failing = "create_deploy_key"; }, changes: {} },
+    { name: "to answer in JSON", fail: () => { cloud.notJson = true; }, changes: {} },
+    { name: "of a token Convex refuses", fail: () => {}, changes: { teamToken: "stale-secret-token" } },
+  ];
+  for (const { name, fail, changes } of failures) {
+    test(`${name} never repeats Convex's reply or the token`, async () => {
+      fail();
+      const answer = JSON.stringify(await issue({ credential: changes }));
+      expect(answer).toContain("SystemFailure");
+      for (const secret of [LEAK, TOKEN, "stale-secret-token"]) expect(answer).not.toContain(secret);
+    });
+  }
+
+  test("to read a credential this connector didn't store never repeats it", async () => {
+    const blob = JSON.stringify({ teamToken: "leaked-blob-secret" });
+    expect(() => system().tokenOf(blob)).toThrow(/^not a credential this connector stored$/);
+    const answer = JSON.stringify(await run(system().exchange({ blob })));
+    expect(answer).toContain("SystemFailure");
+    expect(answer).not.toContain("leaked-blob-secret");
+  });
+
+  test("is never an answer that holds the team token: the gate is told it is secret", () => {
+    expect(system().secretsOf(system().tokenOf(blobOfCredential(credential)))).toContain(TOKEN);
+  });
+});
+
+describe("connecting", () => {
+  test("takes a token of the recorded team, and keeps the blob as given", async () => {
+    const blob = blobOfCredential(credential);
+    expect(await run(system().exchange({ blob }))).toEqual({ credential: { blob, expiresAt: null, refreshable: false }, account: { id: "4242", name: "Convex team 4242" } });
+  });
+  test("refuses a token of another team, and one Convex refuses", async () => {
+    for (const changes of [{ team: TEAM + 1 }, { teamToken: "stale-secret-token" }]) {
+      expect(await run(system().exchange({ blob: blobOfCredential({ ...credential, ...changes }) }))).toEqual({ failed: { _tag: "SystemFailure", message: expect.any(String) } });
+    }
+  });
+});
+
+describe("a server", () => {
+  const managed = { kind: "managed" as const, region: "aws-us-east-1" };
+  const create = (input: { readonly name?: string; readonly hosting?: typeof managed | { readonly kind: "selfHosted"; readonly url: string }; readonly credential?: Partial<ManagedCredential> } = {}) =>
+    run(system().resources.server.create({ ...call({ serverName: "fresh", maybeServerUrl: Option.none(), ...input.credential }), spec: { name: input.name ?? "fresh", hosting: input.hosting ?? managed } }));
+
+  test("is created as a project and production deployment in the team", async () => {
+    expect(await create()).toEqual({ status: "ready", resource: { id: "fresh", name: "fresh", url: "https://fresh.convex.cloud", hosting: "managed" } });
+    expect(cloud.projects.at(-1)).toMatchObject({ slug: "fresh", team: TEAM });
+  });
+  test("is never adopted from a project already there, the installing app's included", async () => {
+    expect(await create({ name: "other", credential: { serverName: "other" } })).toEqual({ status: "refused", reason: expect.stringContaining("already has a project") });
+    expect(await create({ name: "jive-server", credential: { serverName: "jive-server" } })).toEqual({ status: "refused", reason: expect.stringContaining("own project") });
+    expect(cloud.writes).toBe(0);
+  });
+  test("is not created in place of one a grant pins", async () => {
+    expect(await run(system().resources.server.create({ ...call({ serverName: "fresh" }), immutableIds: ["d-fresh"], spec: { name: "fresh", hosting: managed } }))).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toBe(0);
+  });
+  test("is not created under another name than the connection's, in another region, for another team or self-hosted", async () => {
+    expect(await create({ name: "elsewhere" })).toMatchObject({ status: "refused" });
+    expect(await create({ hosting: { ...managed, region: "eu-west-1" } })).toMatchObject({ status: "refused" });
+    expect(await create({ hosting: { kind: "selfHosted", url: "https://own.example" } })).toMatchObject({ status: "refused" });
+    expect(await create({ credential: { team: TEAM + 1 } })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toBe(0);
+  });
+  test("whose deployment could not be made says a person must remove the project, and is refused from then on", async () => {
+    cloud.failing = "create_deployment";
+    const answer = await create();
+    expect(answer).toEqual({ status: "refused", reason: expect.stringContaining("A person must remove the project") });
+    expect(JSON.stringify(answer)).not.toContain(LEAK);
+    cloud.failing = undefined;
+    expect(await create()).toEqual({ status: "refused", reason: expect.stringContaining("already has a project") });
+  });
+  test("is read and listed only when it is the connection's", async () => {
+    const get = (id: string, immutableIds: ReadonlyArray<string> | null = null) => run(system().resources.server.get({ ...call(), id, parts: { name: id }, immutableIds }));
+    expect(await get("acme")).toEqual({ status: "found", resource: { id: "acme", name: "acme", url: "https://acme.convex.cloud", hosting: "managed" } });
+    expect(await get("acme", ["d-acme-before", "d-acme"])).toMatchObject({ status: "found" });
+    expect(await get("acme", ["d-acme-before"])).toEqual({ status: "missing" });
+    for (const id of ["other", "jive-server", "nothing"]) expect(await get(id)).toEqual({ status: "missing" });
+    expect(await run(system().resources.server.list({ ...call(), parent: {} }))).toMatchObject([{ id: "acme" }]);
+    expect(await run(system().resources.server.list({ ...call({ serverName: "jive-server" }), parent: {} }))).toEqual([]);
+  });
+  test("is neither changed nor deleted by the connector", async () => {
+    expect(await run(system().resources.server.update({ ...call(), id: "acme", parts: { name: "acme" }, changes: {} }))).toMatchObject({ status: "refused" });
+    expect(await run(system().resources.server.remove({ ...call(), id: "acme", parts: { name: "acme" } }))).toMatchObject({ status: "personNeeded" });
+    expect(cloud.writes).toBe(0);
+  });
+});

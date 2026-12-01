@@ -1,29 +1,49 @@
 {
+  "$schema": "./package.schema.json",
   "name": "jive-connector-backend-host-convex",
-  "description": "A Jive connector to Convex: a Convex component that creates an organization's managed server and makes each deploy job a key for it. Not built yet.",
-  "version": "0.0.0",
-  "private": true,
+  "description": "A Jive connector for managed Convex deployments, with sealed team credentials and short-lived deploy keys.",
+  "version": "0.1.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "bun report.ts context",
-    "jive:cicd:build": "bun report.ts build",
-    "jive:cicd:audit": "true",
-    "jive:cicd:deploy:plan": "bun report.ts plan",
-    "jive:cicd:upload-artifacts": "true",
-    "jive:cicd:deploy": "false"
+    "jive:cicd:get-config": "jive-connector-backend-host cicd get-config",
+    "jive:cicd:build": "jive-connector-backend-host cicd build",
+    "jive:cicd:audit": "jive-connector-backend-host cicd audit && bun test",
+    "jive:cicd:deploy:plan": "jive-connector-backend-host cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-connector-backend-host cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-connector-backend-host cicd deploy",
+    "codegen": "jive-connector-backend-host codegen",
+    "dev": "jive-connector-backend-host dev"
+  },
+  "dependencies": {
+    "effect": "4.1.7",
+    "jive-abstract-connector": "0.5.1",
+    "jive-abstract-connector-backend-host": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "convex": "1.51.0",
+    "convex-test": "0.0.75",
+    "typescript": "^5.9.3"
   },
   "jive": {
     "cicd": {
       "deploy": {
         "verb": "Publish Tag",
-        "branches": {},
+        "branches": {
+          "main": [
+            "latest"
+          ]
+        },
         "previews": false,
         "sequentially": true
       },
-      "runsOnPullRequests": false,
+      "runsOnPullRequests": true,
       "runsOn": "ubuntu-latest",
-      "requiredSecrets": []
+      "requiredSecrets": ["NPM_TOKEN"]
     }
   }
 }

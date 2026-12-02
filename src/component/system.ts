@@ -2,9 +2,10 @@ import { Effect, Option, Result, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import type { ConnectorSystem, SystemFailure } from "jive-abstract-connector";
 import type { backendHost } from "jive-abstract-connector-backend-host";
-import { credentialOfBlob, type ManagedCredential } from "./credential";
+import { blobOfCredential, credentialOfBlob, type ManagedCredential } from "./credential";
 import { ManagementApi, ManagementRequestFailed, type ConvexCloudDeployment } from "./managementApi/interface";
 import { managementApiLayer } from "./managementApi/impl";
+import { exchangeOAuth, oauthCallback } from "./oauth";
 
 /** Where a new managed deployment is created. */
 const REGIONS = ["aws-us-east-1"];
@@ -93,6 +94,7 @@ function* createServer(input: { readonly credential: ManagedCredential; readonly
   const { credential, name, region } = input;
   const refusal = refusalOfId(credential, name);
   if (Option.isSome(refusal)) return refusal.value;
+  if (Option.isSome(credential.maybeServerUrl)) return refused("this connection already has a recorded production deployment");
   if (!REGIONS.includes(region)) return refused(`no server is created in the region "${region}"`);
   const api = yield* ManagementApi;
   const { teamToken: token, team } = credential;
@@ -139,9 +141,20 @@ export function convexSystem(input: { readonly managementApiUrl: () => string })
     tokenOf: (blob) => Option.getOrThrowWith(credentialOfBlob(blob), () => new Error("not a credential this connector stored")),
     secretsOf: ({ teamToken }) => [teamToken],
     exchange: ({ blob }) => withApi(function* () {
+      const api = yield* ManagementApi;
+      const callback = oauthCallback(blob);
+      if (Option.isSome(callback)) {
+        const { serverName, serverUrl, ownProject } = callback.value;
+        const accessToken = yield* exchangeOAuth(callback.value);
+        const team = yield* api.teamOfToken(accessToken);
+        const credential = { teamToken: accessToken, team, serverName, ownProject, maybeServerUrl: Option.some(serverUrl) };
+        if (Option.isNone(yield* findServer(credential))) {
+          return yield* Effect.fail(new ManagementRequestFailed({ purpose: "connect", detail: "the granted team does not contain the organization's recorded production deployment" }));
+        }
+        return { credential: { blob: blobOfCredential(credential), expiresAt: null, refreshable: false }, account: { id: String(team), name: `Convex team ${team}` } };
+      }
       const credential = credentialOfBlob(blob);
       if (Option.isNone(credential)) return yield* Effect.fail(new ManagementRequestFailed({ purpose: "connect", detail: "what was brought is not a credential of this connector" }));
-      const api = yield* ManagementApi;
       const team = yield* api.teamOfToken(credential.value.teamToken);
       if (team !== credential.value.team) return yield* Effect.fail(new ManagementRequestFailed({ purpose: "connect", detail: "the token is of another team than the one recorded" }));
       return { credential: { blob, expiresAt: null, refreshable: false }, account: { id: String(team), name: `Convex team ${team}` } };

@@ -13,6 +13,7 @@ import type * as connector from "../connector.js";
 import type * as credential from "../credential.js";
 import type * as managementApi_impl from "../managementApi/impl.js";
 import type * as managementApi_interface from "../managementApi/interface.js";
+import type * as oauth from "../oauth.js";
 import type * as servers from "../servers.js";
 import type * as system from "../system.js";
 
@@ -29,6 +30,7 @@ const fullApi: ApiFromModules<{
   credential: typeof credential;
   "managementApi/impl": typeof managementApi_impl;
   "managementApi/interface": typeof managementApi_interface;
+  oauth: typeof oauth;
   servers: typeof servers;
   system: typeof system;
 }> = anyApi as any;

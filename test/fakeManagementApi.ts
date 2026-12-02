@@ -53,6 +53,12 @@ export const serveManagementApi = () => Bun.serve({
   port: 0,
   async fetch(request) {
     const path = new URL(request.url).pathname;
+    if (request.method === "POST" && path === "/oauth/token") {
+      const data = new URLSearchParams(await request.text());
+      if (data.get("client_id") !== "fixture-app" || data.get("client_secret") !== "fixture-only"
+        || data.get("code") !== "fixture-code" || data.get("code_verifier") !== "v".repeat(43)) return new Response(null, { status: 400 });
+      return Response.json({ access_token: TOKEN, token_type: "bearer" });
+    }
     if (request.headers.get("authorization") !== `Bearer ${TOKEN}`) return Response.json({ message: LEAK }, { status: 401 });
     if (cloud.notJson) return new Response(`<html>${LEAK}</html>`);
     if (cloud.failing !== undefined && path.includes(cloud.failing)) return Response.json({ message: LEAK }, { status: 500 });

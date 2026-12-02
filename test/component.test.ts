@@ -13,7 +13,7 @@ const modules = {
   "/convex/connection.ts": () => import("../src/component/connection"),
   "/convex/servers.ts": () => import("../src/component/servers"),
 };
-const ENVIRONMENT = ["CONNECTION_KEY", "CONVEX_MANAGEMENT_API_URL"] as const;
+const ENVIRONMENT = ["CONNECTION_KEY", "CONVEX_MANAGEMENT_API_URL", "CONVEX_OAUTH_CLIENT_ID", "CONVEX_OAUTH_CLIENT_SECRET", "CONVEX_OAUTH_REDIRECT_URI"] as const;
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
 
 const DEPLOYER = { holder: "repository:r1", organization: "org-acme" };
@@ -162,4 +162,26 @@ test("an organization's owner may be given the right to create its server, and o
   for (const name of ["other", "jive-server", "FRESH"]) expect(await create(name)).toMatchObject({ status: "refused" });
   expect(cloud.writes).toBe(0);
   expect(await create("fresh")).toMatchObject({ status: "ready", resource: { id: "fresh", url: "https://fresh.convex.cloud" } });
+});
+
+
+test("Convex OAuth connects only the existing recorded target and allocates nothing", async () => {
+  const redirectUri = "https://jive-test.convex.site/connectors/oauth/callback";
+  process.env.CONVEX_OAUTH_CLIENT_ID = "fixture-app";
+  process.env.CONVEX_OAUTH_CLIENT_SECRET = "fixture-only";
+  process.env.CONVEX_OAUTH_REDIRECT_URI = redirectUri;
+  try {
+    const connect = (serverUrl: string, redirect = redirectUri) => run("connection:connect", {
+      organization: "org-acme", reach: ["acme"], blob: JSON.stringify({
+        code: "fixture-code", verifier: "v".repeat(43), redirectUri: redirect,
+        serverName: "acme", serverUrl, ownProject: "jive-server",
+      }),
+    });
+    expect(await connect("https://other.convex.cloud")).toMatchObject({ status: "refused" });
+    expect(await connect("https://acme.convex.cloud", "https://foreign.example/connectors/oauth/callback")).toMatchObject({ status: "refused" });
+    expect(await connect("https://acme.convex.cloud")).toMatchObject({ status: "connected", connection: acme });
+    expect(cloud.writes).toBe(0);
+  } finally {
+    for (const name of ENVIRONMENT.slice(2)) delete process.env[name];
+  }
 });
